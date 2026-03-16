@@ -1,0 +1,135 @@
+# =============================================================================
+# workstation-security-audit configuration
+# =============================================================================
+# Copy this file to /etc/workstation-security-audit.conf and customize.
+# Or pass a path via: sudo workstation-security-audit --config /path/to/file.conf
+#
+# All variables below show their built-in defaults. Uncomment and modify
+# only what you need to change. The script loads defaults first, then
+# overlays this file, so anything you omit keeps its default value.
+#
+# Regex values use extended grep syntax (grep -E).
+# Array values use bash array syntax: VAR=("item1" "item2")
+# =============================================================================
+
+# ── Wi-Fi ────────────────────────────────────────────────────────────────────
+# Wi-Fi device name. Leave empty to auto-detect the first wireless interface.
+#WIFI_DEV=""
+
+# Wi-Fi profile name. Leave empty to auto-detect the active profile on WIFI_DEV.
+#WIFI_PROFILE=""
+
+# ── WARP / Cloudflare ────────────────────────────────────────────────────────
+# Local DNS addresses used by Cloudflare WARP. Listeners on these addresses
+# are treated as benign in the network exposure check.
+#WARP_LOCAL_DNS=("127.0.2.2" "127.0.2.3")
+
+# Expected warp= values from the Cloudflare trace endpoint.
+# "on" = WARP enabled, "plus" = WARP+ enabled.
+#WARP_EXPECTED_FLAGS=("on" "plus")
+
+# Set to 1 to classify absent WARP as WARN instead of INFO.
+# Default: 0 (absent WARP classified as INFO).
+#WARP_REQUIRED=0
+
+# ── Kernel ───────────────────────────────────────────────────────────────────
+# Kernel taint values considered acceptable. 0 = clean, 4 = out-of-tree module
+# (common with iwlwifi firmware on Intel laptops).
+#KNOWN_TAINT_VALUES=("0" "4")
+
+# Kernel modules expected to lack sig_id (hardware drivers without kernel sig).
+#KNOWN_UNSIGNED_MODULES=("iwlwifi" "i915")
+
+# ── Listeners / network ─────────────────────────────────────────────────────
+# Process names (regex) for benign non-loopback listeners (e.g., mDNS).
+#LISTENER_BENIGN_PROCS_RE='(avahi-daemon)'
+
+# ── LD_PRELOAD ───────────────────────────────────────────────────────────────
+# Regex matching known benign LD_PRELOAD libraries (snap/Firefox sandbox).
+#LD_PRELOAD_BENIGN_RE='(bindtextdomain\.so|libmozsandbox\.so)'
+
+# ── Deleted binaries ─────────────────────────────────────────────────────────
+# Regex for benign deleted-exe paths (memfd_create anonymous mappings, etc.).
+#DELETED_EXE_BENIGN_RE='(/memfd:|anon_inode:)'
+
+# ── Deleted files held open (lsof +L1) ──────────────────────────────────────
+# Regex for benign patterns in lsof +L1 output. Patterns should match
+# specific IPC and session artifacts, not broad path prefixes.
+#LSOF_BENIGN_RE='(memfd:|/dev/shm/|\.cache/fontconfig/|ShmemFD|i915|LSOF_|LC_|gvfs-metadata|dconf-service|/tmp/#[0-9]+ \(deleted\)|\.mozilla/firefox/.*/startupCache|pipewire|wireplumber|pulse-shm|\.nv/GLCache|\.claude/|/tmp/\.org\.chromium\.|/tmp/\.com\.google\.Chrome|/tmp/\.org\.electron\.)'
+
+# ── /dev/shm ─────────────────────────────────────────────────────────────────
+# Regex for benign /dev/shm objects (compositor, browser shared memory).
+#SHM_BENIGN_RE='(mutter|wayland|firefox|\.org\.chromium\.|\.org\.electron\.|pulse-shm)'
+
+# ── Namespaces ───────────────────────────────────────────────────────────────
+# Process names (regex) for expected namespace creators.
+#KNOWN_NS_PROCS_RE='(snap\.|snapd|electron|chromium|firefox|mutter|code|signal|slack|discord|spotify)'
+
+# ── User systemd services ───────────────────────────────────────────────────
+# User services expected on a standard Ubuntu desktop.
+#KNOWN_USER_SERVICES=(
+#    "snap.snapd-desktop-integration.snapd-desktop-integration.service"
+#    "tracker-miner-fs-3.service"
+#    "tracker-extract-3.service"
+#)
+
+# ── Cron ─────────────────────────────────────────────────────────────────────
+# Known /etc/cron.d entries (shipped by Ubuntu or operator-installed).
+#KNOWN_CROND=("e2scrub_all" "sysstat" "popularity-contest" "anacron" ".placeholder")
+#
+# Example adding operator-installed entries:
+#KNOWN_CROND=("e2scrub_all" "sysstat" "popularity-contest" "anacron" ".placeholder" "my-audit-job" "certbot")
+
+# Regex for known/expected user crontab jobs. Matching jobs are classified
+# as INFO instead of WARN. Leave empty to WARN on all user cron jobs.
+#KNOWN_USER_CRON_RE=''
+#
+# Example:
+#KNOWN_USER_CRON_RE='(nightly-backup|weekly-report|aide.*check)'
+
+# ── Modules ──────────────────────────────────────────────────────────────────
+# Known /etc/modules-load.d files shipped by packages or hardware support.
+#KNOWN_MODULES_LOAD=("cups-filters.conf" "modules.conf" "msr.conf")
+
+# ── Systemd units (/etc/systemd/system) ─────────────────────────────────────
+# Regex for units from packages or standard Ubuntu/snap infrastructure.
+# These are silently counted, not warned about.
+#KNOWN_PACKAGED_UNITS_RE='(snap[-.]|snapd|livepatch|cloud-init|whoopsie|cups|postfix|ModemManager|colord|networkd-dispatcher|apt-daily|man-db|fstrim|logrotate|dpkg|phpsessionclean|motd-news|update-notifier|unattended-upgrades|e2scrub|fwupd|thermald|packagekit|polkit|rsyslog|systemd-|avahi|bluetooth|udisks2|accounts-daemon|geoclue|power-profiles-daemon|switcheroo-control|kerneloops|gpu-manager|apport|secureboot-db)'
+
+# Regex for operator-installed local hardening/tuning units.
+# Matched units are reported as a single summarized WARN unless --verbose
+# or --show-config is used. Set to match local units on this machine.
+#KNOWN_LOCAL_UNITS_RE=''
+#
+# Example for a hardened workstation:
+#KNOWN_LOCAL_UNITS_RE='(my-hardening-svc|my-audit-timer|my-tuning-svc|warp-svc)'
+
+# ── Autostart ────────────────────────────────────────────────────────────────
+# Regex for known ~/.config/autostart entries (GNOME/Ubuntu desktop standard).
+#KNOWN_AUTOSTART_RE='(gnome-keyring|org\.gnome\.|gnome-initial-setup|gnome-welcome-tour|im-launch|orca|at-spi-dbus-bus|pulseaudio|snap-userd-autostart|ubuntu-report|update-notifier|vino-server|tracker|evolution-alarm|caribou|blueman|nm-applet|xdg-user-dirs)'
+
+# ── EFI boot entries ─────────────────────────────────────────────────────────
+# Regex for recognized EFI boot entries (OS loaders, standard firmware paths).
+# Matched entries are silently passed.
+#KNOWN_EFI_RE='(shimx64|grubx64|fwupd|ubuntu|Windows|memtest|microsoft|PXE.*Network|USB.*Storage|Internal.*Storage|IPv[46]|EFI.*Network|UEFI.*Boot|Diagnostic|Recovery|Setup)'
+
+# Regex for OEM firmware UI entries (vendor setup utilities, diagnostics).
+# These are classified as INFO (not WARN) on vendor hardware.
+#EFI_OEM_FIRMWARE_RE='(FrontPage|SurfaceFrontPage|Dell|HP\b|Lenovo|ThinkPad|Acer|ASUS|Toshiba|Razer|Framework|Internal.*Shell|Firmware.*Update|OEM|Factory|Onboard.*NIC|System.*Setup|BIOS.*Setup)'
+
+# ── Immutable files ──────────────────────────────────────────────────────────
+# Regex for known immutable files that should not trigger warnings.
+# Leave empty to warn about all immutable files found.
+#KNOWN_IMMUTABLE_RE=''
+#
+# Example for a hardened workstation with firewall helpers and resolv.conf locked:
+#KNOWN_IMMUTABLE_RE='(/etc/resolv\.conf|/etc/nftables\.conf|/usr/local/sbin/fw-)'
+
+# ── rkhunter ─────────────────────────────────────────────────────────────────
+# Additional regex patterns to filter from rkhunter output (beyond built-in
+# filters for /dev/shm, hostname, boilerplate).
+#RKHUNTER_FILTER_RE=''
+
+# ── chkrootkit ───────────────────────────────────────────────────────────────
+# Additional regex patterns to filter from chkrootkit output.
+#CHKROOTKIT_FILTER_RE=''

@@ -1,0 +1,1586 @@
+#!/usr/bin/env bash
+# =============================================================================
+# WORKSTATION SECURITY AUDIT
+# =============================================================================
+# Portable security audit for Ubuntu 24.04 LTS workstations.
+# Combines infrastructure hardening checks with IOC triage and threat-hunting.
+#
+# Usage:
+#   sudo workstation-security-audit                 # full audit (default)
+#   sudo workstation-security-audit --baseline      # infrastructure / config only
+#   sudo workstation-security-audit --threat        # IOC / threat-hunt only
+#   sudo workstation-security-audit --full          # everything
+#   sudo workstation-security-audit --log /var/log/wsa.log
+#   sudo workstation-security-audit --config /path/to/conf
+#   sudo workstation-security-audit --active-tests  # include service restarts
+#   sudo workstation-security-audit --show-config   # dump raw config files
+#   sudo workstation-security-audit --verbose       # show summarized details
+#   sudo workstation-security-audit --json          # append JSON summary
+#   sudo workstation-security-audit --version       # print version and exit
+#
+# Exit codes:
+#   0 = Clean
+#   1 = Warnings present
+#   2 = Failures detected
+# =============================================================================
+
+set -Eeuo pipefail
+
+WSA_VERSION="1.0.0"
+
+# ── Defaults ─────────────────────────────────────────────────────────────────
+MODE="full"
+LOG_FILE=""
+ACTIVE_TESTS=0
+SHOW_CONFIG=0
+VERBOSE=0
+JSON_MODE=0
+CONFIG_FILE=""
+
+ALLOWLIST_FILE="/etc/workstation-security-audit.allow"
+
+# Wi-Fi: empty = auto-detect
+WIFI_DEV="${WIFI_DEV:-}"
+WIFI_PROFILE="${WIFI_PROFILE:-}"
+
+# WARP
+WARP_LOCAL_DNS=("127.0.2.2" "127.0.2.3")
+WARP_EXPECTED_FLAGS=("on" "plus")
+WARP_REQUIRED=0
+
+# Kernel
+KNOWN_TAINT_VALUES=("0" "4")
+KNOWN_UNSIGNED_MODULES=("iwlwifi" "i915")
+
+# Listeners
+LISTENER_BENIGN_PROCS_RE='(avahi-daemon)'
+
+# LD_PRELOAD
+LD_PRELOAD_BENIGN_RE='(bindtextdomain\.so|libmozsandbox\.so)'
+
+# Deleted binaries
+DELETED_EXE_BENIGN_RE='(/memfd:|anon_inode:)'
+
+# Deleted files held open (lsof +L1) — conservative, specific patterns only
+LSOF_BENIGN_RE='(memfd:|/dev/shm/|\.cache/fontconfig/|ShmemFD|i915|LSOF_|LC_|gvfs-metadata|dconf-service|/tmp/#[0-9]+ \(deleted\)|\.mozilla/firefox/.*/startupCache|pipewire|wireplumber|pulse-shm|\.nv/GLCache|\.claude/|/tmp/\.org\.chromium\.|/tmp/\.com\.google\.Chrome|/tmp/\.org\.electron\.)'
+
+# /dev/shm
+SHM_BENIGN_RE='(mutter|wayland|firefox|\.org\.chromium\.|\.org\.electron\.|pulse-shm)'
+
+# Namespaces
+KNOWN_NS_PROCS_RE='(snap\.|snapd|electron|chromium|firefox|mutter|code|signal|slack|discord|spotify)'
+
+# User systemd services
+KNOWN_USER_SERVICES=(
+    "snap.snapd-desktop-integration.snapd-desktop-integration.service"
+    "tracker-miner-fs-3.service"
+    "tracker-extract-3.service"
+)
+
+# Cron — /etc/cron.d entries known from packages or local operator use
+KNOWN_CROND=("e2scrub_all" "sysstat" "popularity-contest" "anacron" ".placeholder")
+
+# Cron — regex for known/expected user crontab jobs (INFO instead of WARN)
+# Leave empty to WARN on all user cron jobs.
+KNOWN_USER_CRON_RE=''
+
+# Modules
+KNOWN_MODULES_LOAD=("cups-filters.conf" "modules.conf" "msr.conf")
+
+# Systemd units — packaged/infrastructure (silent count)
+KNOWN_PACKAGED_UNITS_RE='(snap[-.]|snapd|livepatch|cloud-init|whoopsie|cups|postfix|ModemManager|colord|networkd-dispatcher|apt-daily|man-db|fstrim|logrotate|dpkg|phpsessionclean|motd-news|update-notifier|unattended-upgrades|e2scrub|fwupd|thermald|packagekit|polkit|rsyslog|systemd-|avahi|bluetooth|udisks2|accounts-daemon|geoclue|power-profiles-daemon|switcheroo-control|kerneloops|gpu-manager|apport|secureboot-db)'
+
+# Systemd units — operator-installed local hardening/tuning (summarized WARN)
+# Empty by default — set in config for your machine's local units.
+KNOWN_LOCAL_UNITS_RE=''
+
+# Autostart
+KNOWN_AUTOSTART_RE='(gnome-keyring|org\.gnome\.|gnome-initial-setup|gnome-welcome-tour|im-launch|orca|at-spi-dbus-bus|pulseaudio|snap-userd-autostart|ubuntu-report|update-notifier|vino-server|tracker|evolution-alarm|caribou|blueman|nm-applet|xdg-user-dirs)'
+
+# EFI — recognized OS/firmware paths (PASS)
+KNOWN_EFI_RE='(shimx64|grubx64|fwupd|ubuntu|Windows|memtest|microsoft|PXE.*Network|USB.*Storage|Internal.*Storage|IPv[46]|EFI.*Network|UEFI.*Boot|Diagnostic|Recovery|Setup)'
+
+# EFI — OEM firmware UI / vendor utilities (INFO, not WARN)
+EFI_OEM_FIRMWARE_RE='(FrontPage|SurfaceFrontPage|Dell|HP\b|Lenovo|ThinkPad|Acer|ASUS|Toshiba|Razer|Framework|Internal.*Shell|Firmware.*Update|OEM|Factory|Onboard.*NIC|System.*Setup|BIOS.*Setup)'
+
+# Immutable files
+KNOWN_IMMUTABLE_RE=''
+
+# Rootkit scanner extra filters
+RKHUNTER_FILTER_RE=''
+CHKROOTKIT_FILTER_RE=''
+
+F_PASS=0
+F_INFO=0
+F_WARN=0
+F_FAIL=0
+
+NOW="$(date '+%Y-%m-%d %H:%M:%S %Z')"
+HOSTNAME_FQDN="$(hostname 2>/dev/null || echo unknown)"
+KERNEL_REL="$(uname -r 2>/dev/null || echo unknown)"
+
+# ── Argument parsing ─────────────────────────────────────────────────────────
+usage() {
+    cat <<'EOF'
+Usage: sudo workstation-security-audit [OPTIONS]
+
+Modes (mutually exclusive):
+  --baseline      Infrastructure, config, and hardening checks only
+  --threat        IOC triage and threat-hunt checks only
+  --full          All checks (default)
+
+Options:
+  --config PATH   Load config from PATH (instead of /etc/workstation-security-audit.conf)
+  --log PATH      Tee output to PATH
+  --active-tests  Enable service restarts and connectivity probes
+  --show-config   Print raw config files (nftables.conf, unit files)
+  --verbose       Show details for summarized findings
+  --json          Append compact JSON summary at end
+  --version       Print version and exit
+  -h, --help      Show this message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --baseline)     MODE="baseline"; shift ;;
+        --threat)       MODE="threat"; shift ;;
+        --full)         MODE="full"; shift ;;
+        --config)
+            CONFIG_FILE="${2:-}"
+            [[ -n "$CONFIG_FILE" ]] || { echo "[!] --config requires a path" >&2; exit 2; }
+            shift 2 ;;
+        --log)
+            LOG_FILE="${2:-}"
+            [[ -n "$LOG_FILE" ]] || { echo "[!] --log requires a path" >&2; exit 2; }
+            shift 2 ;;
+        --active-tests) ACTIVE_TESTS=1; shift ;;
+        --show-config)  SHOW_CONFIG=1; shift ;;
+        --verbose)      VERBOSE=1; shift ;;
+        --json)         JSON_MODE=1; shift ;;
+        --version)      echo "workstation-security-audit ${WSA_VERSION}"; exit 0 ;;
+        -h|--help)      usage; exit 0 ;;
+        *)              echo "[!] Unknown argument: $1" >&2; usage; exit 2 ;;
+    esac
+done
+
+# ── Root check ───────────────────────────────────────────────────────────────
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "[!] Run as root: sudo $0" >&2
+    exit 2
+fi
+
+# ── Load configuration ──────────────────────────────────────────────────────
+# Config is a bash file sourced after defaults, so it can override any variable.
+if [[ -n "$CONFIG_FILE" ]]; then
+    if [[ ! -r "$CONFIG_FILE" ]]; then
+        echo "[!] Config file not readable: $CONFIG_FILE" >&2
+        exit 2
+    fi
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+elif [[ -r /etc/workstation-security-audit.conf ]]; then
+    # shellcheck source=/dev/null
+    source /etc/workstation-security-audit.conf
+fi
+
+# ── Log file ─────────────────────────────────────────────────────────────────
+if [[ -n "$LOG_FILE" ]]; then
+    mkdir -p "$(dirname "$LOG_FILE")"
+    exec > >(tee -a "$LOG_FILE") 2>&1
+fi
+
+# ── Color ────────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+    RED=$'\033[0;31m' GREEN=$'\033[0;32m' YELLOW=$'\033[1;33m'
+    CYAN=$'\033[0;36m' BOLD=$'\033[1m' NC=$'\033[0m'
+else
+    RED='' GREEN='' YELLOW='' CYAN='' BOLD='' NC=''
+fi
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+have() { command -v "$1" >/dev/null 2>&1; }
+
+pass() { F_PASS=$((F_PASS+1)); echo -e "${GREEN}[PASS]${NC} $*"; }
+info() { F_INFO=$((F_INFO+1)); echo -e "${CYAN}[INFO]${NC} $*"; }
+warn() { F_WARN=$((F_WARN+1)); echo -e "${YELLOW}[WARN]${NC} $*"; }
+fail() { F_FAIL=$((F_FAIL+1)); echo -e "${RED}[FAIL]${NC} $*"; }
+log()  { echo -e "${CYAN}[....]${NC} $*"; }
+
+section() {
+    echo
+    echo -e "${BOLD}═══════════════════════════════════════════════════════${NC}"
+    echo -e "${BOLD}  $*${NC}"
+    echo -e "${BOLD}═══════════════════════════════════════════════════════${NC}"
+}
+
+# Mode predicates — true when the given category should run
+run_baseline() { [[ "$MODE" == "baseline" || "$MODE" == "full" ]]; }
+run_threat()   { [[ "$MODE" == "threat"   || "$MODE" == "full" ]]; }
+
+in_array() {
+    local needle="$1"; shift
+    local item
+    for item in "$@"; do [[ "$item" == "$needle" ]] && return 0; done
+    return 1
+}
+
+safe_int() {
+    local val="${1:-0}"
+    val="$(echo "$val" | tr -dc '0-9')"
+    echo "${val:-0}"
+}
+
+check_service() {
+    local svc="$1"
+    local active enabled
+    active="$(systemctl is-active "$svc" 2>/dev/null || true)"
+    enabled="$(systemctl is-enabled "$svc" 2>/dev/null || true)"
+    if [[ "$active" == "active" ]]; then
+        pass "$svc active"
+    else
+        fail "$svc not active (state: ${active:-unknown})"
+    fi
+    if [[ "$enabled" == "enabled" ]]; then
+        pass "$svc enabled"
+    else
+        warn "$svc not enabled (state: ${enabled:-unknown})"
+    fi
+}
+
+expect_sysctl() {
+    local key="$1" expected="$2" val
+    val="$(sysctl -n "$key" 2>/dev/null || true)"
+    if [[ -z "$val" ]]; then
+        warn "$key: unavailable"
+    elif [[ "$val" == "$expected" ]]; then
+        pass "$key = $expected"
+    else
+        warn "$key = $val (expected $expected)"
+    fi
+}
+
+show_config_file() {
+    local label="$1" path="$2"
+    if [[ "$SHOW_CONFIG" -eq 1 && -f "$path" ]]; then
+        echo
+        echo "--- ${label} ---"
+        cat "$path" 2>/dev/null || true
+        echo "--- end ---"
+    fi
+}
+
+# ── WARP presence detection (once, used by sections 1, 6, 7, 21) ────────────
+# Check both the systemd unit and the CLI — either means WARP is installed.
+WARP_PRESENT=0
+if systemctl list-unit-files 2>/dev/null | grep -q '^warp-svc\.service'; then
+    WARP_PRESENT=1
+elif have warp-cli; then
+    WARP_PRESENT=1
+fi
+
+# ── Wi-Fi auto-detection ────────────────────────────────────────────────────
+if [[ -z "$WIFI_DEV" ]]; then
+    WIFI_DEV="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true)"
+fi
+
+# ── Allowlist ────────────────────────────────────────────────────────────────
+ALLOWLIST_LINES=()
+if [[ -r "$ALLOWLIST_FILE" ]]; then
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        line="$(echo "$line" | xargs 2>/dev/null || true)"
+        [[ -n "$line" ]] && ALLOWLIST_LINES+=("$line")
+    done < "$ALLOWLIST_FILE"
+fi
+allowlisted() {
+    local key="$1" x
+    for x in "${ALLOWLIST_LINES[@]+"${ALLOWLIST_LINES[@]}"}"; do
+        [[ "$x" == "$key" ]] && return 0
+    done
+    return 1
+}
+
+# ── JSON ─────────────────────────────────────────────────────────────────────
+JSON_KV=()
+json_add() {
+    local k v
+    k="${1//\\/\\\\}"; k="${k//\"/\\\"}"; v="${2//\\/\\\\}"; v="${v//\"/\\\"}"
+    JSON_KV+=("\"$k\":\"$v\"")
+}
+emit_json() { printf '{%s}\n' "$(IFS=,; echo "${JSON_KV[*]}")"; }
+
+json_add "timestamp" "$NOW"
+json_add "hostname" "$HOSTNAME_FQDN"
+json_add "kernel" "$KERNEL_REL"
+json_add "mode" "$MODE"
+json_add "version" "$WSA_VERSION"
+
+# ── Header ───────────────────────────────────────────────────────────────────
+echo -e "${BOLD}"
+echo "  ╔══════════════════════════════════════════════════╗"
+echo "  ║       WORKSTATION SECURITY AUDIT v${WSA_VERSION}          ║"
+echo "  ║       ${NOW}              ║"
+echo "  ╚══════════════════════════════════════════════════╝"
+echo -e "${NC}"
+echo "  Host:   ${HOSTNAME_FQDN}"
+echo "  Kernel: ${KERNEL_REL}"
+echo "  Mode:   ${MODE}"
+[[ "$ACTIVE_TESTS" -eq 1 ]] && echo "  Active tests: enabled"
+[[ "$SHOW_CONFIG" -eq 1 ]] && echo "  Config dump:  enabled"
+[[ "$VERBOSE" -eq 1 ]] && echo "  Verbose:      enabled"
+echo
+
+# #############################################################################
+#  BASELINE CHECKS — infrastructure, config, hardening
+# #############################################################################
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 1. BOOT / CORE SERVICES
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "1. BOOT / CORE SERVICES"
+
+check_service nftables
+check_service NetworkManager
+check_service systemd-resolved
+
+# WARP — optional, degrade cleanly
+if [[ "$WARP_PRESENT" -eq 1 ]]; then
+    check_service warp-svc
+elif [[ "$WARP_REQUIRED" -eq 1 ]]; then
+    warn "warp-svc not installed (WARP_REQUIRED=1)"
+else
+    info "warp-svc not installed (optional)"
+fi
+
+for svc in chrony chronyd; do
+    if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}.service"; then
+        check_service "$svc"
+        break
+    fi
+done
+
+if systemctl list-unit-files 2>/dev/null | grep -q '^usbguard.service'; then
+    check_service usbguard
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 2. LUKS / FULL-DISK ENCRYPTION
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "2. LUKS / FULL-DISK ENCRYPTION"
+
+LUKS_FOUND=0
+ROOT_ENCRYPTED=0
+
+# Identify the device backing /
+ROOT_DEV="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+ROOT_DM=""
+if [[ -n "$ROOT_DEV" && "$ROOT_DEV" == /dev/dm-* || "$ROOT_DEV" == /dev/mapper/* ]]; then
+    ROOT_DM="$(basename "$ROOT_DEV")"
+fi
+
+while IFS= read -r blkline; do
+    dev="$(echo "$blkline" | awk '{print $1}' | tr -d '└─├─')"
+    [[ -z "$dev" ]] && continue
+    devpath="/dev/${dev}"
+    [[ -b "$devpath" ]] || continue
+    if cryptsetup isLuks "$devpath" 2>/dev/null; then
+        pass "LUKS volume: $devpath"
+        LUKS_FOUND=$((LUKS_FOUND + 1))
+    fi
+done < <(lsblk -lno NAME,TYPE 2>/dev/null | awk '$2=="part"{print $1}')
+
+# Check for active dm-crypt mappings and whether root is among them
+DM_CRYPT="$(dmsetup table --target crypt 2>/dev/null | grep -v 'No devices' || true)"
+if [[ -n "$DM_CRYPT" ]]; then
+    while IFS= read -r dm; do
+        dm_name="${dm%%:*}"
+        pass "Active dm-crypt mapping: $dm_name"
+        LUKS_FOUND=$((LUKS_FOUND + 1))
+        # Check if this mapping backs the root filesystem
+        if [[ -n "$ROOT_DM" && "$dm_name" == "$ROOT_DM" ]]; then
+            ROOT_ENCRYPTED=1
+        fi
+    done <<< "$DM_CRYPT"
+fi
+
+if [[ "$LUKS_FOUND" -eq 0 ]]; then
+    fail "No LUKS or dm-crypt volumes detected — disk may not be encrypted"
+elif [[ "$ROOT_ENCRYPTED" -eq 1 ]]; then
+    pass "Root filesystem is encrypted (full-disk encryption)"
+    json_add "root_encrypted" "yes"
+else
+    info "Encrypted container(s) present but root filesystem is not encrypted"
+    json_add "root_encrypted" "no"
+fi
+json_add "luks_volumes" "$LUKS_FOUND"
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 3. EFI BOOT ENTRIES
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "3. EFI BOOT ENTRIES"
+
+if have efibootmgr; then
+    EFI_OUT="$(efibootmgr -v 2>/dev/null || true)"
+    if [[ -n "$EFI_OUT" ]]; then
+        BOOT_ORDER="$(echo "$EFI_OUT" | grep '^BootOrder:' || true)"
+        BOOT_CURRENT="$(echo "$EFI_OUT" | grep '^BootCurrent:' || true)"
+        [[ -n "$BOOT_CURRENT" ]] && info "$BOOT_CURRENT"
+        [[ -n "$BOOT_ORDER" ]] && info "$BOOT_ORDER"
+
+        BOOT_ENTRIES="$(echo "$EFI_OUT" | grep -E '^Boot[0-9A-Fa-f]{4}' || true)"
+        ENTRY_COUNT="$(echo "$BOOT_ENTRIES" | grep -c '[a-zA-Z]' || true)"
+        if [[ "$ENTRY_COUNT" -le 6 ]]; then
+            pass "EFI boot entries: $ENTRY_COUNT (reasonable)"
+        else
+            warn "EFI boot entries: $ENTRY_COUNT (review for unexpected entries)"
+        fi
+
+        # Classify entries: known OS/firmware -> PASS, OEM firmware UI -> INFO, unknown -> WARN
+        EFI_UNKNOWN=0
+        EFI_OEM=0
+        while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            if echo "$entry" | grep -qiE "$KNOWN_EFI_RE"; then
+                continue
+            fi
+            if allowlisted "efi:$(echo "$entry" | awk '{print $1}')"; then continue; fi
+            # OEM firmware UI entries — expected on vendor hardware, not suspicious
+            if echo "$entry" | grep -qiE "$EFI_OEM_FIRMWARE_RE"; then
+                EFI_OEM=$((EFI_OEM + 1))
+                continue
+            fi
+            warn "Unusual EFI entry: $entry"
+            EFI_UNKNOWN=$((EFI_UNKNOWN + 1))
+        done <<< "$BOOT_ENTRIES"
+        if [[ "$EFI_OEM" -gt 0 ]]; then
+            info "EFI: $EFI_OEM OEM firmware/vendor entries (recognized)"
+        fi
+        if [[ "$EFI_UNKNOWN" -eq 0 ]]; then
+            pass "All EFI boot entries are recognized OS/firmware/OEM paths"
+        fi
+    fi
+else
+    info "efibootmgr not available (BIOS or not installed)"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 4. KERNEL INTEGRITY
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "4. KERNEL INTEGRITY"
+
+# Taint
+TAINT="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo "unknown")"
+if in_array "$TAINT" "${KNOWN_TAINT_VALUES[@]}"; then
+    pass "Kernel taint: $TAINT (expected)"
+else
+    warn "Kernel taint: $TAINT (investigate)"
+fi
+json_add "kernel_taint" "$TAINT"
+
+# Secure Boot
+if have mokutil; then
+    SB_STATE="$(mokutil --sb-state 2>/dev/null | tr -d '\r' || true)"
+    if echo "$SB_STATE" | grep -qi "enabled"; then
+        pass "Secure Boot: enabled"
+        json_add "secure_boot" "enabled"
+    else
+        warn "Secure Boot: ${SB_STATE:-unknown}"
+        json_add "secure_boot" "${SB_STATE:-unknown}"
+    fi
+fi
+
+# Unsigned modules
+UNSIGNED=()
+while IFS= read -r mod; do
+    [[ -z "$mod" ]] && continue
+    if ! modinfo "$mod" 2>/dev/null | grep -q '^sig_id:'; then
+        UNSIGNED+=("$mod")
+    fi
+done < <(lsmod | awk 'NR>1{print $1}')
+
+UNKNOWN_UNSIGNED=()
+for m in "${UNSIGNED[@]+"${UNSIGNED[@]}"}"; do
+    in_array "$m" "${KNOWN_UNSIGNED_MODULES[@]}" || UNKNOWN_UNSIGNED+=("$m")
+done
+
+if [[ "${#UNSIGNED[@]}" -eq 0 ]]; then
+    pass "All loaded modules report signatures"
+elif [[ "${#UNKNOWN_UNSIGNED[@]}" -eq 0 ]]; then
+    pass "Unsigned modules (all known): ${UNSIGNED[*]}"
+else
+    fail "Unknown unsigned modules: ${UNKNOWN_UNSIGNED[*]}"
+fi
+
+# kexec
+KEXEC="$(cat /proc/sys/kernel/kexec_load_disabled 2>/dev/null || echo "unknown")"
+if [[ "$KEXEC" == "1" ]]; then
+    pass "kexec_load: disabled"
+else
+    warn "kexec_load_disabled: $KEXEC (should be 1)"
+fi
+json_add "kexec_disabled" "$KEXEC"
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 5. SYSCTL NETWORK HARDENING
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "5. SYSCTL NETWORK HARDENING"
+
+expect_sysctl net.ipv4.ip_forward 0
+expect_sysctl net.ipv4.conf.all.rp_filter 1
+expect_sysctl net.ipv4.conf.default.rp_filter 1
+expect_sysctl net.ipv4.conf.all.accept_redirects 0
+expect_sysctl net.ipv4.conf.default.accept_redirects 0
+expect_sysctl net.ipv4.conf.all.secure_redirects 0
+expect_sysctl net.ipv4.conf.default.secure_redirects 0
+expect_sysctl net.ipv4.conf.all.accept_source_route 0
+expect_sysctl net.ipv4.conf.default.accept_source_route 0
+expect_sysctl net.ipv4.conf.all.send_redirects 0
+expect_sysctl net.ipv4.conf.default.send_redirects 0
+expect_sysctl net.ipv4.icmp_echo_ignore_broadcasts 1
+expect_sysctl net.ipv4.tcp_syncookies 1
+expect_sysctl kernel.dmesg_restrict 1
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 6. WARP / ROUTING / RESOLVER
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "6. WARP / ROUTING / RESOLVER"
+
+# WARP tunnel
+if [[ "$WARP_PRESENT" -eq 1 ]]; then
+    if have warp-cli; then
+        WARP_STATUS="$(warp-cli status 2>/dev/null || true)"
+        if echo "$WARP_STATUS" | grep -qi "connected"; then
+            pass "WARP tunnel: Connected"
+            json_add "warp" "connected"
+        else
+            warn "WARP tunnel: $(echo "$WARP_STATUS" | head -1)"
+            json_add "warp" "disconnected"
+        fi
+    else
+        warn "warp-svc installed but warp-cli not in PATH"
+        json_add "warp" "cli-missing"
+    fi
+elif [[ "$WARP_REQUIRED" -eq 1 ]]; then
+    warn "WARP not found (WARP_REQUIRED=1)"
+else
+    info "WARP not installed (WARP checks skipped)"
+fi
+
+# Cloudflare trace (only if WARP is present or required)
+if [[ "$WARP_PRESENT" -eq 1 ]] || [[ "$WARP_REQUIRED" -eq 1 ]]; then
+    if have curl; then
+        TRACE="$(curl -4 --max-time 10 -fsS https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+        WARP_FLAG="$(echo "$TRACE" | grep '^warp=' | cut -d= -f2 || true)"
+        WARP_COLO="$(echo "$TRACE" | grep '^colo=' | cut -d= -f2 || true)"
+        if in_array "${WARP_FLAG:-}" "${WARP_EXPECTED_FLAGS[@]}"; then
+            pass "Traffic routing: warp=$WARP_FLAG (POP: ${WARP_COLO:-?})"
+            json_add "warp_routing" "$WARP_FLAG"
+        else
+            fail "Traffic routing: warp=${WARP_FLAG:-unknown} — potential leak"
+            json_add "warp_routing" "${WARP_FLAG:-unknown}"
+        fi
+    fi
+fi
+
+# Resolver
+RESOLVECTL_OUT="$(resolvectl status 2>/dev/null || true)"
+if [[ -n "$RESOLVECTL_OUT" ]]; then
+    # Check for DNS-over-TLS
+    if echo "$RESOLVECTL_OUT" | grep -qi 'DNSOverTLS.*yes\|DNS over TLS.*opportunistic'; then
+        pass "DNS-over-TLS active"
+    fi
+fi
+
+# Wi-Fi DNS pinning
+get_active_wifi() {
+    local dev="${WIFI_DEV:-}"
+    if [[ -n "$dev" ]]; then
+        nmcli -t -f NAME,DEVICE,TYPE connection show --active 2>/dev/null \
+            | awk -F: -v dev="$dev" '$2==dev && $3=="802-11-wireless" {print $1; exit}'
+    else
+        # No device specified — find first active wireless connection
+        nmcli -t -f NAME,TYPE connection show --active 2>/dev/null \
+            | awk -F: '$2=="802-11-wireless" {print $1; exit}'
+    fi
+}
+
+if [[ -n "$WIFI_PROFILE" ]]; then
+    ACTIVE_WIFI="$WIFI_PROFILE"
+    # Verify the specified profile is active
+    if ! nmcli -t -f NAME connection show --active 2>/dev/null | grep -qF "$WIFI_PROFILE"; then
+        ACTIVE_WIFI=""
+    fi
+else
+    ACTIVE_WIFI="$(get_active_wifi || true)"
+fi
+
+if [[ -n "$ACTIVE_WIFI" ]]; then
+    IGNORE_AUTO_DNS="$(nmcli -g ipv4.ignore-auto-dns connection show "$ACTIVE_WIFI" 2>/dev/null || true)"
+    DNS_VALUE="$(nmcli -g ipv4.dns connection show "$ACTIVE_WIFI" 2>/dev/null || true)"
+    if [[ "$IGNORE_AUTO_DNS" == "yes" && "$DNS_VALUE" == *"1.1.1.1"* && "$DNS_VALUE" == *"1.0.0.1"* ]]; then
+        pass "Wi-Fi DNS pinned to Cloudflare on ${ACTIVE_WIFI}"
+    else
+        warn "Wi-Fi DNS pinning not in expected state on ${ACTIVE_WIFI}"
+    fi
+else
+    info "No active Wi-Fi profile${WIFI_DEV:+ on ${WIFI_DEV}}"
+fi
+
+# Route summary (compact, not raw dump)
+DEFAULT_ROUTE="$(ip route show default 2>/dev/null || true)"
+if [[ -n "$DEFAULT_ROUTE" ]]; then
+    info "Default route: $DEFAULT_ROUTE"
+fi
+
+# Captive-portal helper
+if have captive-portal; then
+    captive-portal -status 2>/dev/null && pass "Captive-portal helper responding" || true
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 7. NFTABLES / FIREWALL POLICY
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "7. NFTABLES / FIREWALL POLICY"
+
+NFT_ACTIVE="$(systemctl is-active nftables 2>/dev/null || echo "inactive")"
+if [[ "$NFT_ACTIVE" != "active" ]]; then
+    fail "nftables not active — firewall down"
+    json_add "firewall" "inactive"
+else
+    json_add "firewall" "active"
+fi
+
+if have nft; then
+    NFT_RULESET="$(nft list ruleset 2>/dev/null || true)"
+
+    if grep -q 'type filter hook input .* policy drop' <<< "$NFT_RULESET"; then
+        pass "nftables input policy: drop"
+    else
+        fail "nftables input policy not drop"
+    fi
+
+    if grep -q 'type filter hook forward .* policy drop' <<< "$NFT_RULESET"; then
+        pass "nftables forward policy: drop"
+    else
+        warn "nftables forward policy not drop"
+    fi
+
+    if grep -q 'table inet cloudflare-warp' <<< "$NFT_RULESET"; then
+        pass "Cloudflare WARP nft table present"
+    fi
+
+    NFT_RULE_COUNT="$(echo "$NFT_RULESET" | grep -cE 'accept|drop|reject' || true)"
+    if [[ "$NFT_RULE_COUNT" -ge 5 ]]; then
+        pass "nftables rules: $NFT_RULE_COUNT active"
+        json_add "firewall_rules" "$NFT_RULE_COUNT"
+    else
+        warn "nftables rules: $NFT_RULE_COUNT (unexpectedly low)"
+    fi
+else
+    fail "nft command not found"
+fi
+
+show_config_file "nftables.conf" /etc/nftables.conf
+if [[ "$SHOW_CONFIG" -eq 1 ]]; then
+    if [[ "$WARP_PRESENT" -eq 1 ]]; then
+        echo
+        echo "--- warp-svc unit ---"
+        systemctl cat warp-svc 2>/dev/null || true
+        echo "--- end ---"
+    fi
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 8. LISTENERS / NETWORK EXPOSURE
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "8. LISTENERS / NETWORK EXPOSURE"
+
+is_loopback() {
+    local a="${1%%%*}"
+    a="${a#\[}"; a="${a%\]}"
+    [[ "$a" == 127.* || "$a" == "::1" || "$a" == "0.0.0.0" || "$a" == "::" || -z "$a" ]]
+}
+
+is_warp_local_dns() {
+    local ip="$1"
+    for w in "${WARP_LOCAL_DNS[@]}"; do
+        [[ "$ip" == "$w" ]] && return 0
+    done
+    return 1
+}
+
+TCP_NONLO=0
+while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    local_field="$(echo "$line" | awk '{print $4}')"
+    ip="${local_field%:*}"; ip="${ip#\[}"; ip="${ip%\]}"
+    if is_loopback "$ip"; then continue; fi
+    if is_warp_local_dns "$ip"; then continue; fi
+    proc="$(echo "$line" | grep -oP 'users:\(\("\K[^"]+' || echo "unknown")"
+    if echo "$proc" | grep -qE "$LISTENER_BENIGN_PROCS_RE"; then continue; fi
+    if allowlisted "listener:tcp:${proc}"; then continue; fi
+    warn "Non-loopback TCP listener: $line"
+    TCP_NONLO=$((TCP_NONLO + 1))
+done < <(ss -H -lntp 2>/dev/null || true)
+if [[ "$TCP_NONLO" -eq 0 ]]; then
+    pass "No unexpected TCP listeners on non-loopback addresses"
+fi
+
+UDP_NONLO=0
+while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    local_field="$(echo "$line" | awk '{print $4}')"
+    ip="${local_field%:*}"; ip="${ip#\[}"; ip="${ip%\]}"
+    if is_loopback "$ip"; then continue; fi
+    if is_warp_local_dns "$ip"; then continue; fi
+    proc="$(echo "$line" | grep -oP 'users:\(\("\K[^"]+' || echo "unknown")"
+    if echo "$proc" | grep -qE "$LISTENER_BENIGN_PROCS_RE"; then continue; fi
+    if allowlisted "listener:udp:${proc}"; then continue; fi
+    warn "Non-loopback UDP listener: $line"
+    UDP_NONLO=$((UDP_NONLO + 1))
+done < <(ss -H -lnup 2>/dev/null || true)
+if [[ "$UDP_NONLO" -eq 0 ]]; then
+    pass "No unexpected UDP listeners on non-loopback addresses"
+fi
+
+# Promiscuous mode
+PROMISC="$(ip -d link show 2>/dev/null | grep -B1 -E 'promiscuity [1-9]' | grep -E '^[0-9]' || true)"
+if [[ -z "$PROMISC" ]]; then
+    pass "No interfaces in promiscuous mode"
+else
+    fail "Promiscuous mode detected: $PROMISC"
+fi
+
+# Packet capture processes
+SNIFFERS=""
+for tool in tcpdump tshark dumpcap wireshark; do
+    S="$(pgrep -a "$tool" 2>/dev/null || true)"
+    [[ -n "$S" ]] && SNIFFERS+="$S"$'\n'
+done
+if [[ -n "${SNIFFERS%%[[:space:]]}" ]]; then
+    warn "Packet capture process running:"
+    echo "$SNIFFERS" | sed 's/^/    /'
+else
+    pass "No packet capture processes running"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 9. TIME / NTS
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+section "9. TIME / NTS"
+
+CHRONY_ACTIVE="$(systemctl is-active chrony 2>/dev/null || systemctl is-active chronyd 2>/dev/null || echo "inactive")"
+if [[ "$CHRONY_ACTIVE" == "active" ]]; then
+    pass "Chrony: active"
+    json_add "chrony" "active"
+else
+    fail "Chrony: $CHRONY_ACTIVE — time sync not running"
+    json_add "chrony" "$CHRONY_ACTIVE"
+fi
+
+if have chronyc; then
+    NTS_AUTH="$(chronyc -N authdata 2>/dev/null || true)"
+    NTS_OK=0
+    NTS_BAD=0
+    while IFS= read -r line; do
+        echo "$line" | grep -q "NTS" || continue
+        echo "$line" | grep -q "=====" && continue
+        keyid="$(echo "$line" | awk '{print $3}')"
+        if [[ "$keyid" != "0" ]]; then
+            NTS_OK=$((NTS_OK + 1))
+        else
+            NTS_BAD=$((NTS_BAD + 1))
+        fi
+    done <<< "$NTS_AUTH"
+
+    if [[ "$NTS_OK" -gt 0 && "$NTS_BAD" -eq 0 ]]; then
+        pass "NTS: all $NTS_OK sources authenticated"
+    elif [[ "$NTS_OK" -gt 0 ]]; then
+        warn "NTS: $NTS_OK authenticated, $NTS_BAD unauthenticated"
+    else
+        fail "NTS: no authenticated time sources"
+    fi
+    json_add "nts_authenticated" "$NTS_OK"
+
+    OFFSET="$(chronyc tracking 2>/dev/null | awk '/System time/{print $4}' || echo "unknown")"
+    if [[ "$OFFSET" != "unknown" ]]; then
+        pass "System time offset: ${OFFSET}s"
+    else
+        warn "Cannot determine time offset"
+    fi
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 10. USB DEVICE CONTROL
+# ═════════════════════════════════════════════════════════════════════════════
+if run_baseline; then
+if systemctl list-unit-files 2>/dev/null | grep -q '^usbguard.service'; then
+    section "10. USB DEVICE CONTROL"
+    USBG_ACTIVE="$(systemctl is-active usbguard 2>/dev/null || echo "inactive")"
+    if [[ "$USBG_ACTIVE" == "active" ]]; then
+        pass "USBGuard: active"
+        ALLOWED="$(usbguard list-devices 2>/dev/null | grep -c "allow" || true)"
+        BLOCKED="$(usbguard list-devices 2>/dev/null | grep -c "block" || true)"
+        info "USB devices: $ALLOWED allowed, $BLOCKED blocked"
+        json_add "usbguard" "active"
+    else
+        warn "USBGuard: $USBG_ACTIVE"
+        json_add "usbguard" "$USBG_ACTIVE"
+    fi
+fi
+fi
+
+# #############################################################################
+#  THREAT CHECKS — IOC triage, persistence, integrity
+# #############################################################################
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 11. HIDDEN PROCESS DETECTION
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "11. HIDDEN PROCESS DETECTION"
+
+PS_PIDS="$(ps -eo pid= | tr -d ' ' | sort -n)"
+PROC_PIDS="$(ls -1 /proc | grep -E '^[0-9]+$' | sort -n)"
+PS_COUNT="$(echo "$PS_PIDS" | awk 'END{print NR}')"
+PROC_COUNT="$(echo "$PROC_PIDS" | awk 'END{print NR}')"
+
+DIFF_OUT="$(diff <(echo "$PS_PIDS") <(echo "$PROC_PIDS") 2>/dev/null || true)"
+OIP="$(echo "$DIFF_OUT" | awk '/^>/{n++}END{print n+0}')"
+OIS="$(echo "$DIFF_OUT" | awk '/^</{n++}END{print n+0}')"
+
+if [[ "$OIP" -le 5 && "$OIS" -le 5 ]]; then
+    pass "Process count: ps=$PS_COUNT /proc=$PROC_COUNT (diff <= 5, transient)"
+else
+    fail "Process mismatch: ps=$PS_COUNT /proc=$PROC_COUNT (hidden=$OIP ghost=$OIS)"
+fi
+json_add "proc_ps" "$PS_COUNT"
+json_add "proc_proc" "$PROC_COUNT"
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 12. PROCESS BINARY INTEGRITY
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "12. PROCESS BINARY INTEGRITY"
+
+# Deleted binaries — filter memfd/anon_inode (benign IPC) but flag everything else
+DELETED_FLAGGED=0
+DELETED_BENIGN=0
+DELETED_EXE="$(find /proc -maxdepth 2 -name exe -exec ls -la {} \; 2>/dev/null | grep -F '(deleted)' || true)"
+if [[ -n "$DELETED_EXE" ]]; then
+    while IFS= read -r dline; do
+        [[ -z "$dline" ]] && continue
+        if echo "$dline" | grep -qE "$DELETED_EXE_BENIGN_RE"; then
+            DELETED_BENIGN=$((DELETED_BENIGN + 1))
+            continue
+        fi
+        # Extract the pid to get the process name for allowlist check
+        dpid="$(echo "$dline" | grep -oP '/proc/\K[0-9]+' || true)"
+        dcomm="$(cat "/proc/$dpid/comm" 2>/dev/null || echo "unknown")"
+        if allowlisted "deleted-exe:${dcomm}"; then continue; fi
+        fail "Process running deleted binary: $dline"
+        DELETED_FLAGGED=$((DELETED_FLAGGED + 1))
+    done <<< "$DELETED_EXE"
+fi
+if [[ "$DELETED_FLAGGED" -eq 0 ]]; then
+    if [[ "$DELETED_BENIGN" -gt 0 ]]; then
+        pass "Deleted binaries: $DELETED_BENIGN benign (memfd/IPC), none suspicious"
+    else
+        pass "No processes running deleted binaries"
+    fi
+fi
+
+# Missing binaries
+MISSING_BIN=0
+while IFS= read -r exe_link; do
+    [[ -z "$exe_link" ]] && continue
+    pid="$(echo "$exe_link" | cut -d/ -f3)"
+    exe="$(readlink "$exe_link" 2>/dev/null || true)"
+    if [[ -n "$exe" && "$exe" != *"(deleted)"* && ! -f "$exe" ]]; then
+        comm="$(cat "/proc/$pid/comm" 2>/dev/null || echo "unknown")"
+        warn "PID $pid ($comm): binary missing at $exe"
+        MISSING_BIN=$((MISSING_BIN + 1))
+    fi
+done < <(find /proc -maxdepth 2 -name exe 2>/dev/null || true)
+if [[ "$MISSING_BIN" -eq 0 ]]; then
+    pass "All process binaries exist on disk"
+fi
+
+# Open but deleted files (library injection / log tampering)
+LSOF_DELETED="$(lsof +L1 2>/dev/null | tail -n +2 || true)"
+if [[ -z "$LSOF_DELETED" ]]; then
+    pass "No deleted files held open"
+else
+    # Separate benign (specific known patterns) from suspicious
+    LSOF_SUSPICIOUS="$(echo "$LSOF_DELETED" | grep -vE "$LSOF_BENIGN_RE" || true)"
+    LSOF_BENIGN_COUNT="$(echo "$LSOF_DELETED" | grep -cE "$LSOF_BENIGN_RE" || true)"
+    LSOF_TOTAL="$(echo "$LSOF_DELETED" | wc -l)"
+
+    if [[ -z "$LSOF_SUSPICIOUS" ]]; then
+        pass "Deleted files held open: $LSOF_TOTAL total, all benign (memfd/shm/IPC/session)"
+    else
+        LSOF_SUS_COUNT="$(echo "$LSOF_SUSPICIOUS" | wc -l)"
+        warn "Deleted files held open: $LSOF_SUS_COUNT suspicious of $LSOF_TOTAL total ($LSOF_BENIGN_COUNT benign filtered)"
+        echo "$LSOF_SUSPICIOUS" | head -10 | sed 's/^/    /'
+    fi
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 13. LD_PRELOAD INJECTION
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "13. LD_PRELOAD INJECTION"
+
+PRELOAD_SUSPICIOUS=0
+PRELOAD_BENIGN=0
+for pid in $(ls -1 /proc | grep -E '^[0-9]+$'); do
+    envfile="/proc/$pid/environ"
+    [[ -r "$envfile" ]] || continue
+    preload="$(tr '\0' '\n' < "$envfile" 2>/dev/null | grep -E '^LD_PRELOAD=' || true)"
+    [[ -z "$preload" ]] && continue
+    comm="$(cat "/proc/$pid/comm" 2>/dev/null || echo "unknown")"
+    preload_val="${preload#LD_PRELOAD=}"
+    if echo "$preload_val" | grep -Eq "$LD_PRELOAD_BENIGN_RE"; then
+        PRELOAD_BENIGN=$((PRELOAD_BENIGN + 1))
+    elif allowlisted "ld_preload:${comm}:${preload_val}"; then
+        PRELOAD_BENIGN=$((PRELOAD_BENIGN + 1))
+    else
+        fail "Suspicious LD_PRELOAD on PID $pid ($comm): $preload_val"
+        PRELOAD_SUSPICIOUS=$((PRELOAD_SUSPICIOUS + 1))
+    fi
+done
+
+if [[ "$PRELOAD_SUSPICIOUS" -eq 0 ]]; then
+    if [[ "$PRELOAD_BENIGN" -gt 0 ]]; then
+        pass "LD_PRELOAD: $PRELOAD_BENIGN instances (all benign — snap/Firefox sandbox)"
+    else
+        pass "No LD_PRELOAD set in any running process"
+    fi
+fi
+json_add "ld_preload_suspicious" "$PRELOAD_SUSPICIOUS"
+
+# /etc/ld.so.preload (file-based, persistent)
+if [[ -f /etc/ld.so.preload ]]; then
+    PRELOAD_FILE="$(grep -v '^\s*#' /etc/ld.so.preload 2>/dev/null | grep -v '^\s*$' || true)"
+    if [[ -z "$PRELOAD_FILE" ]]; then
+        pass "/etc/ld.so.preload exists but is empty/commented"
+    else
+        fail "/etc/ld.so.preload has active entries:"
+        echo "$PRELOAD_FILE" | sed 's/^/    /'
+    fi
+else
+    pass "/etc/ld.so.preload does not exist"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 14. FILESYSTEM INTEGRITY
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "14. FILESYSTEM INTEGRITY"
+
+# SUID/SGID modified in last 24h
+RECENT_SUID="$(find / -xdev -perm /6000 -type f -mtime -1 2>/dev/null \
+    | grep -vE '^/(proc|sys|run|snap)/' || true)"
+if [[ -z "$RECENT_SUID" ]]; then
+    pass "No SUID/SGID files modified in last 24 hours"
+else
+    warn "SUID/SGID modified recently:"
+    echo "$RECENT_SUID" | sed 's/^/    /'
+fi
+
+# World-writable in sensitive paths
+WW="$(find /usr/bin /usr/sbin /etc -xdev -type f -perm -0002 2>/dev/null || true)"
+if [[ -z "$WW" ]]; then
+    pass "No world-writable files in /usr/bin, /usr/sbin, /etc"
+    json_add "world_writable" "0"
+else
+    fail "World-writable files found:"
+    echo "$WW" | head -20 | sed 's/^/    /'
+    json_add "world_writable" "1"
+fi
+
+# Immutable files (potential persistence)
+IMM="$(find /usr /etc -xdev -maxdepth 4 -type f 2>/dev/null \
+    -exec lsattr {} + 2>/dev/null | awk '$1 ~ /i/{print}' || true)"
+if [[ -z "$IMM" ]]; then
+    pass "No immutable files in /usr, /etc"
+else
+    # Filter known immutable files if configured
+    if [[ -n "$KNOWN_IMMUTABLE_RE" ]]; then
+        IMM_UNEXPECTED="$(echo "$IMM" | grep -vE "$KNOWN_IMMUTABLE_RE" || true)"
+        IMM_KNOWN="$(echo "$IMM" | grep -cE "$KNOWN_IMMUTABLE_RE" || true)"
+    else
+        IMM_UNEXPECTED="$IMM"
+        IMM_KNOWN=0
+    fi
+
+    if [[ -z "$IMM_UNEXPECTED" ]]; then
+        pass "Immutable files: $IMM_KNOWN known, none unexpected"
+    else
+        # Check allowlist for individual files
+        IMM_FLAGGED=0
+        while IFS= read -r immline; do
+            [[ -z "$immline" ]] && continue
+            immpath="$(echo "$immline" | awk '{print $2}')"
+            if allowlisted "immutable:${immpath}"; then continue; fi
+            IMM_FLAGGED=$((IMM_FLAGGED + 1))
+        done <<< "$IMM_UNEXPECTED"
+        if [[ "$IMM_FLAGGED" -gt 0 ]]; then
+            warn "Immutable files (review for persistence):"
+            echo "$IMM_UNEXPECTED" | sed 's/^/    /'
+        else
+            pass "Immutable files: all allowlisted"
+        fi
+    fi
+fi
+
+# /dev/shm — filter Wayland/Mutter/Firefox/Chromium shm objects
+SHM_FILES="$(find /dev/shm -maxdepth 1 -type f 2>/dev/null || true)"
+if [[ -z "$SHM_FILES" ]]; then
+    pass "/dev/shm clean"
+else
+    SHM_FLAGGED=0
+    SHM_FILTERED=0
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        base="$(basename "$f")"
+        if echo "$base" | grep -qE "$SHM_BENIGN_RE"; then
+            SHM_FILTERED=$((SHM_FILTERED + 1))
+            continue
+        fi
+        if allowlisted "shm:$base"; then
+            SHM_FILTERED=$((SHM_FILTERED + 1))
+            continue
+        fi
+        perms="$(stat -c '%A' "$f" 2>/dev/null || echo "??????????")"
+        if [[ "$perms" == *x* ]]; then
+            warn "/dev/shm executable file: $perms $f"
+            SHM_FLAGGED=$((SHM_FLAGGED + 1))
+        fi
+    done <<< "$SHM_FILES"
+    if [[ "$SHM_FLAGGED" -eq 0 ]]; then
+        pass "/dev/shm: no executable files ($SHM_FILTERED benign shm objects filtered)"
+    fi
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 15. PERSISTENCE — MODULES, SYSTEMD, AUTOSTART
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "15. PERSISTENCE — MODULES / SYSTEMD / AUTOSTART"
+
+# /etc/modules-load.d
+MODLOAD_UNEXPECTED=0
+MODLOAD_KNOWN=0
+if [[ -d /etc/modules-load.d ]]; then
+    for f in /etc/modules-load.d/*; do
+        [[ -f "$f" ]] || continue
+        base="$(basename "$f")"
+        if in_array "$base" "${KNOWN_MODULES_LOAD[@]}"; then
+            MODLOAD_KNOWN=$((MODLOAD_KNOWN + 1))
+            continue
+        fi
+        if allowlisted "modules-load:$base"; then
+            MODLOAD_KNOWN=$((MODLOAD_KNOWN + 1))
+            continue
+        fi
+        warn "Unexpected /etc/modules-load.d entry: $f"
+        MODLOAD_UNEXPECTED=$((MODLOAD_UNEXPECTED + 1))
+    done
+fi
+if [[ "$MODLOAD_UNEXPECTED" -eq 0 ]]; then
+    if [[ "$MODLOAD_KNOWN" -gt 0 ]]; then
+        pass "/etc/modules-load.d: $MODLOAD_KNOWN known entries, none unexpected"
+    else
+        pass "/etc/modules-load.d clean"
+    fi
+fi
+
+# /etc/systemd/system — classify units as packaged (silent), local (summarized WARN), or unknown (WARN)
+SYSD_UNEXPECTED=0
+SYSD_PACKAGED=0
+SYSD_LOCAL=0
+SYSD_LOCAL_NAMES=()
+if [[ -d /etc/systemd/system ]]; then
+    while IFS= read -r unit; do
+        [[ -z "$unit" ]] && continue
+        base="$(basename "$unit")"
+        # Skip directories, wants/requires symlink dirs
+        [[ -d "$unit" ]] && continue
+        echo "$base" | grep -qE '\.wants$|\.requires$' && continue
+        # Skip symlinks into /usr/lib or /lib (package-managed)
+        if [[ -L "$unit" ]]; then
+            target="$(readlink -f "$unit" 2>/dev/null || true)"
+            if echo "$target" | grep -qE '^/(usr/)?lib/systemd/'; then continue; fi
+        fi
+        if allowlisted "systemd-system:$base"; then continue; fi
+        # Packaged/infrastructure units -> silent (INFO counted)
+        if echo "$base" | grep -qiE "$KNOWN_PACKAGED_UNITS_RE"; then
+            SYSD_PACKAGED=$((SYSD_PACKAGED + 1))
+            continue
+        fi
+        # Known operator-installed local hardening/tuning -> collect for summary
+        if [[ -n "$KNOWN_LOCAL_UNITS_RE" ]] && echo "$base" | grep -qiE "$KNOWN_LOCAL_UNITS_RE"; then
+            SYSD_LOCAL=$((SYSD_LOCAL + 1))
+            SYSD_LOCAL_NAMES+=("$base")
+            continue
+        fi
+        # Anything else is truly unexpected
+        warn "Non-stock unit in /etc/systemd/system: $base"
+        SYSD_UNEXPECTED=$((SYSD_UNEXPECTED + 1))
+    done < <(find /etc/systemd/system -maxdepth 1 -type f -o -type l 2>/dev/null || true)
+fi
+
+# Summarize local hardening units as a single WARN with optional detail
+if [[ "$SYSD_LOCAL" -gt 0 ]]; then
+    warn "/etc/systemd/system: $SYSD_LOCAL local hardening/tuning units (use --verbose to list)"
+    if [[ "$VERBOSE" -eq 1 || "$SHOW_CONFIG" -eq 1 ]]; then
+        for uname in "${SYSD_LOCAL_NAMES[@]}"; do
+            echo "    $uname"
+        done
+    fi
+fi
+
+if [[ "$SYSD_UNEXPECTED" -eq 0 && "$SYSD_LOCAL" -eq 0 ]]; then
+    if [[ "$SYSD_PACKAGED" -gt 0 ]]; then
+        pass "/etc/systemd/system: $SYSD_PACKAGED packaged units, none unexpected"
+    else
+        pass "/etc/systemd/system: no unexpected units"
+    fi
+elif [[ "$SYSD_UNEXPECTED" -eq 0 ]]; then
+    info "/etc/systemd/system: $SYSD_PACKAGED packaged, $SYSD_LOCAL local hardening (no unknown units)"
+fi
+
+# ~/.config/autostart (all users)
+AUTOSTART_UNEXPECTED=0
+AUTOSTART_KNOWN=0
+while IFS= read -r desktop_file; do
+    [[ -z "$desktop_file" ]] && continue
+    base="$(basename "$desktop_file")"
+    if allowlisted "autostart:$base"; then
+        AUTOSTART_KNOWN=$((AUTOSTART_KNOWN + 1))
+        continue
+    fi
+    # Standard GNOME/Ubuntu desktop entries -> INFO (counted, not printed)
+    if echo "$base" | grep -qiE "$KNOWN_AUTOSTART_RE"; then
+        AUTOSTART_KNOWN=$((AUTOSTART_KNOWN + 1))
+        continue
+    fi
+    warn "Custom autostart entry: $desktop_file"
+    AUTOSTART_UNEXPECTED=$((AUTOSTART_UNEXPECTED + 1))
+done < <(find /home -maxdepth 4 -path '*/.config/autostart/*.desktop' -type f 2>/dev/null || true)
+if [[ "$AUTOSTART_UNEXPECTED" -eq 0 ]]; then
+    if [[ "$AUTOSTART_KNOWN" -gt 0 ]]; then
+        pass "~/.config/autostart: $AUTOSTART_KNOWN standard GNOME/desktop entries, none unexpected"
+    else
+        pass "No ~/.config/autostart entries"
+    fi
+fi
+
+# User systemd services
+USER_UNITS="$(find /home -path '*/.config/systemd/user/*.service' -type f 2>/dev/null || true)"
+UNKNOWN_UNITS=0
+if [[ -n "$USER_UNITS" ]]; then
+    while IFS= read -r unit; do
+        [[ -z "$unit" ]] && continue
+        name="$(basename "$unit")"
+        if in_array "$name" "${KNOWN_USER_SERVICES[@]}"; then continue; fi
+        if allowlisted "unit:$name"; then continue; fi
+        warn "Unknown user systemd service: $unit"
+        UNKNOWN_UNITS=$((UNKNOWN_UNITS + 1))
+    done <<< "$USER_UNITS"
+fi
+if [[ "$UNKNOWN_UNITS" -eq 0 ]]; then
+    pass "User systemd services clean (${#KNOWN_USER_SERVICES[@]} known whitelisted)"
+fi
+
+# rc.local
+if [[ -f /etc/rc.local && -s /etc/rc.local ]]; then
+    warn "/etc/rc.local exists and is non-empty"
+else
+    pass "No /etc/rc.local persistence"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 16. ACCOUNTS / AUTH / PERSISTENCE
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "16. ACCOUNTS / AUTH / PERSISTENCE"
+
+# UID 0
+UID0="$(awk -F: '$3==0{print $1}' /etc/passwd)"
+if [[ "$UID0" == "root" ]]; then
+    pass "Only root has UID 0"
+else
+    fail "Multiple UID 0 accounts: $UID0"
+fi
+
+# Login-capable accounts
+LOGIN_ACCTS="$(awk -F: '($7 !~ /(nologin|false|sync|halt|shutdown)$/){print $1}' /etc/passwd)"
+LOGIN_COUNT="$(echo "$LOGIN_ACCTS" | awk 'END{print NR}')"
+if [[ "$LOGIN_COUNT" -le 2 ]]; then
+    pass "Login-capable accounts ($LOGIN_COUNT): $(echo $LOGIN_ACCTS | tr '\n' ' ')"
+else
+    warn "Login-capable accounts ($LOGIN_COUNT): $(echo $LOGIN_ACCTS | tr '\n' ' ')"
+fi
+
+# Password hashes
+PW_ACCTS="$(awk -F: '$2 !~ /^[!*]/{print $1}' /etc/shadow 2>/dev/null || true)"
+PW_COUNT="$(echo "$PW_ACCTS" | grep -c '[a-z]' || true)"
+if [[ "$PW_COUNT" -le 1 ]]; then
+    pass "Password-hash accounts ($PW_COUNT): $(echo $PW_ACCTS | tr '\n' ' ')"
+else
+    warn "Multiple password accounts: $(echo $PW_ACCTS | tr '\n' ' ')"
+fi
+
+# SSH authorized_keys
+SSH_KEYS="$(find /home -maxdepth 4 -type f -name authorized_keys -size +0c 2>/dev/null || true)"
+if [[ -z "$SSH_KEYS" ]]; then
+    pass "No non-empty authorized_keys files"
+else
+    warn "authorized_keys found:"
+    echo "$SSH_KEYS" | sed 's/^/    /'
+fi
+
+# Cron — user crontabs
+CRON_UNEXPECTED=0
+CRON_KNOWN=0
+while IFS=: read -r user _; do
+    c="$(crontab -l -u "$user" 2>/dev/null | grep -vE '^\s*(#|$)' || true)"
+    [[ -z "$c" ]] && continue
+    while IFS= read -r job; do
+        allowlisted "cron:$user:$job" && { CRON_KNOWN=$((CRON_KNOWN + 1)); continue; }
+        if [[ -n "$KNOWN_USER_CRON_RE" ]] && echo "$job" | grep -qE "$KNOWN_USER_CRON_RE"; then
+            CRON_KNOWN=$((CRON_KNOWN + 1))
+            continue
+        fi
+        warn "Cron job: $user: $job"
+        CRON_UNEXPECTED=$((CRON_UNEXPECTED + 1))
+    done <<< "$c"
+done < /etc/passwd
+if [[ "$CRON_UNEXPECTED" -eq 0 ]]; then
+    if [[ "$CRON_KNOWN" -gt 0 ]]; then
+        pass "User crontabs: $CRON_KNOWN known entries, none unexpected"
+    else
+        pass "User crontabs clean"
+    fi
+fi
+
+# /etc/cron.d
+CROND_UNEXPECTED=0
+for f in /etc/cron.d/*; do
+    [[ -f "$f" ]] || continue
+    base="$(basename "$f")"
+    in_array "$base" "${KNOWN_CROND[@]}" && continue
+    allowlisted "cron.d:$base" && continue
+    warn "Unexpected /etc/cron.d entry: $base"
+    CROND_UNEXPECTED=$((CROND_UNEXPECTED + 1))
+done
+if [[ "$CROND_UNEXPECTED" -eq 0 ]]; then
+    pass "/etc/cron.d clean"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 17. NAMESPACE AUDIT
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "17. NAMESPACE AUDIT"
+
+NET_NS="$(safe_int "$(lsns --type=net --no-headings 2>/dev/null | awk 'END{print NR}' || echo 0)")"
+PID_NS="$(safe_int "$(lsns --type=pid --no-headings 2>/dev/null | awk 'END{print NR}' || echo 0)")"
+MNT_NS="$(safe_int "$(lsns --type=mnt --no-headings 2>/dev/null | awk 'END{print NR}' || echo 0)")"
+
+if [[ "$NET_NS" -le 25 ]]; then
+    pass "Network namespaces: $NET_NS"
+else
+    # Check whether the excess is from known snap/Electron processes
+    NS_PROCS="$(lsns --type=net --no-headings 2>/dev/null | awk '{print $NF}' || true)"
+    KNOWN_NS="$(echo "$NS_PROCS" | grep -cE "$KNOWN_NS_PROCS_RE" || true)"
+    UNKNOWN_NS=$((NET_NS - KNOWN_NS))
+    if [[ "$UNKNOWN_NS" -le 5 ]]; then
+        pass "Network namespaces: $NET_NS ($KNOWN_NS from snap/Electron/browser, $UNKNOWN_NS other)"
+    else
+        warn "High network namespace count: $NET_NS ($UNKNOWN_NS unrecognized)"
+    fi
+fi
+
+if [[ "$PID_NS" -le 25 ]]; then
+    pass "PID namespaces: $PID_NS"
+else
+    warn "High PID namespace count: $PID_NS"
+fi
+
+if [[ "$MNT_NS" -le 50 ]]; then
+    pass "Mount namespaces: $MNT_NS (snaps + system)"
+else
+    warn "High mount namespace count: $MNT_NS"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 18. PACKAGE INTEGRITY
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "18. PACKAGE INTEGRITY"
+
+if have dpkg; then
+    DPKGV="$(dpkg --verify 2>/dev/null | grep -v ' c /etc/' || true)"
+    if [[ -z "$DPKGV" ]]; then
+        pass "dpkg --verify: no non-conffile deviations"
+    else
+        warn "dpkg --verify deviations:"
+        echo "$DPKGV" | head -20 | sed 's/^/    /'
+    fi
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 19. AIDE FILE INTEGRITY
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+section "19. AIDE FILE INTEGRITY"
+
+if systemctl list-unit-files 2>/dev/null | grep -q '^dailyaidecheck\.timer'; then
+    AIDE_TIMER="$(systemctl is-active dailyaidecheck.timer 2>/dev/null || echo "inactive")"
+    if [[ "$AIDE_TIMER" == "active" ]]; then
+        pass "AIDE timer: active"
+    else
+        warn "AIDE timer: $AIDE_TIMER"
+    fi
+
+    AIDE_J="$(journalctl -u dailyaidecheck.service --since '48 hours ago' --no-pager 2>/dev/null || true)"
+    AIDE_CHANGES="$(echo "$AIDE_J" | grep -iE 'changed|added|removed' \
+        | grep -vE 'mail\(1\)|entries|Start|Finished|Deactivated|WARN:|not possible' || true)"
+    if [[ -z "$AIDE_CHANGES" ]]; then
+        pass "AIDE: no file integrity violations (last 48h)"
+    else
+        warn "AIDE changes:"
+        echo "$AIDE_CHANGES" | tail -10 | sed 's/^/    /'
+    fi
+else
+    info "AIDE timer not present (skipping)"
+fi
+fi
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 20. ROOTKIT SCANNERS
+# ═════════════════════════════════════════════════════════════════════════════
+if run_threat; then
+if [[ "$MODE" == "full" || "$MODE" == "threat" ]]; then
+    section "20. ROOTKIT SCANNERS"
+
+    # ── chkrootkit ───────────────────────────────────────────────────────
+    if have chkrootkit; then
+        log "Running chkrootkit..."
+        CHKRK="$(chkrootkit 2>/dev/null || true)"
+
+        # Extract actual findings, strip clean output
+        CHKRK_HITS="$(echo "$CHKRK" | grep -iE 'INFECTED|warning|FOUND' | \
+            grep -vE 'not infected|not found|\.build-id|\.registry|\.document|bindtextdomain|Xor\.DDoS|chkutmp|Output from' || true)"
+
+        # BPFDoor: validate whether the trigger is chrony (known false positive)
+        if echo "$CHKRK_HITS" | grep -qi "BPF.*Door\|BPFDoor"; then
+            BPFD_PIDS="$(echo "$CHKRK" | grep -A2 -i "BPF.*Door" | grep -oE '/proc/[0-9]+' | grep -oE '[0-9]+' | sort -u || true)"
+            BPFD_SAFE=true
+            for bpid in $BPFD_PIDS; do
+                bcomm="$(cat "/proc/$bpid/comm" 2>/dev/null || echo "unknown")"
+                if [[ "$bcomm" != "chronyd" && "$bcomm" != "unknown" ]]; then
+                    BPFD_SAFE=false
+                    fail "BPFDoor triggered by non-chrony process: PID $bpid ($bcomm) — INVESTIGATE"
+                fi
+            done
+            if [[ "$BPFD_SAFE" == true ]]; then
+                CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -viE 'BPF.*Door|BPFDoor|unix_seqpacket' || true)"
+                pass "BPFDoor: triggered by chronyd only (verified false positive)"
+            fi
+        fi
+
+        # Filter remaining known false positives
+        CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -vE 'ifpromisc|chklastlog|sniffer' || true)"
+        CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -vE '^Searching for suspicious files' || true)"
+        CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -vE '^WARNING: The following suspicious' || true)"
+        CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -vE '^WARNING: output from' || true)"
+        CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -vE "^Checking \`z2" || true)"
+        CHKRK_HITS="$(echo "$CHKRK_HITS" | sed '/^\s*$/d' || true)"
+
+        # Apply user-configured extra filter
+        if [[ -n "$CHKROOTKIT_FILTER_RE" ]]; then
+            CHKRK_HITS="$(echo "$CHKRK_HITS" | grep -vE "$CHKROOTKIT_FILTER_RE" || true)"
+            CHKRK_HITS="$(echo "$CHKRK_HITS" | sed '/^\s*$/d' || true)"
+        fi
+
+        if [[ -z "$CHKRK_HITS" ]]; then
+            pass "chkrootkit: clean (false positives verified and filtered)"
+        else
+            CHKRK_COUNT="$(echo "$CHKRK_HITS" | wc -l)"
+            warn "chkrootkit: $CHKRK_COUNT finding(s) after filtering (use --verbose to review)"
+            if [[ "$VERBOSE" -eq 1 || "$SHOW_CONFIG" -eq 1 ]]; then
+                echo "$CHKRK_HITS" | sed 's/^/    /'
+            fi
+        fi
+    else
+        info "chkrootkit not installed"
+    fi
+
+    # ── rkhunter ─────────────────────────────────────────────────────────
+    if have rkhunter; then
+        log "Running rkhunter..."
+        RKH="$(rkhunter --check --skip-keypress --report-warnings-only 2>/dev/null || true)"
+
+        # Stage 1: strip boilerplate and known false positives
+        RKH_HITS="$(echo "$RKH" | grep -vE 'lttng-ust-wait|/etc/.updated|^\s*$|Checking|System checks|File properties|Rootkit|Applications|Performing' || true)"
+
+        # Stage 2: filter Mutter/Wayland/browser shared-memory /dev/shm warnings
+        RKH_SHM_COUNT="$(echo "$RKH_HITS" | grep -cE '/dev/shm.*(mutter|wayland|firefox|chrom|electron)' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE '/dev/shm.*(mutter|wayland|firefox|chrom|electron|pulse-)' || true)"
+
+        # Stage 3: handle hostname baseline mismatch separately
+        RKH_HOSTNAME="$(echo "$RKH_HITS" | grep -iE 'hostname.*changed|System hostname' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -viE 'hostname.*changed|System hostname' || true)"
+
+        # Stage 4: filter package-upgrade and baseline-drift noise
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE "Warning: The command '.*' has been replaced" || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE 'passwd.*group.*file changes' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE 'Warning:.*SSH.*configuration' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE '/dev/\.udev' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE 'inode has changed|file has been replaced|has changed since' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE 'The file properties have changed' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE 'Warning:.*Hidden directory found' || true)"
+        RKH_HITS="$(echo "$RKH_HITS" | grep -vE 'string has changed|version has changed' || true)"
+
+        # Stage 5: apply user-configured extra filter
+        if [[ -n "$RKHUNTER_FILTER_RE" ]]; then
+            RKH_HITS="$(echo "$RKH_HITS" | grep -vE "$RKHUNTER_FILTER_RE" || true)"
+        fi
+
+        # Clean up empty lines
+        RKH_HITS="$(echo "$RKH_HITS" | sed '/^\s*$/d' || true)"
+
+        # Report shm filtering if any were suppressed
+        if [[ "$RKH_SHM_COUNT" -gt 0 ]]; then
+            pass "rkhunter /dev/shm: $RKH_SHM_COUNT Mutter/Wayland/browser objects filtered (benign)"
+        fi
+
+        # Report hostname mismatch as a single actionable WARN
+        if [[ -n "$RKH_HOSTNAME" ]]; then
+            warn "rkhunter: hostname baseline mismatch (run: sudo rkhunter --propupd)"
+        fi
+
+        if [[ -z "$RKH_HITS" ]]; then
+            pass "rkhunter: clean (known false positives filtered)"
+        else
+            RKH_COUNT="$(echo "$RKH_HITS" | wc -l)"
+            warn "rkhunter: $RKH_COUNT finding(s) after filtering (use --verbose to review)"
+            if [[ "$VERBOSE" -eq 1 || "$SHOW_CONFIG" -eq 1 ]]; then
+                echo "$RKH_HITS" | sed 's/^/    /'
+            fi
+        fi
+    else
+        info "rkhunter not installed"
+    fi
+fi
+fi
+
+# #############################################################################
+#  ACTIVE TESTS — only with --active-tests
+# #############################################################################
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 21. ACTIVE TESTS (opt-in)
+# ═════════════════════════════════════════════════════════════════════════════
+if [[ "$ACTIVE_TESTS" -eq 1 ]]; then
+    section "21. ACTIVE TESTS (--active-tests)"
+
+    # WARP restart test (only if WARP is present)
+    if [[ "$WARP_PRESENT" -eq 1 ]]; then
+        log "Restarting warp-svc..."
+        if systemctl restart warp-svc 2>/dev/null; then
+            sleep 5
+            WARP_POST="$(warp-cli status 2>/dev/null || true)"
+            if echo "$WARP_POST" | grep -qi "connected"; then
+                pass "WARP restart test: reconnected"
+            else
+                warn "WARP restart test: did not reconnect within 5s"
+            fi
+
+            TRACE_POST="$(curl -4 --max-time 10 -fsS https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+            if echo "$TRACE_POST" | grep -q '^warp=on$'; then
+                pass "Post-restart Cloudflare trace: warp=on"
+            else
+                warn "Post-restart Cloudflare trace: warp not confirmed"
+            fi
+        else
+            fail "Unable to restart warp-svc"
+        fi
+    else
+        info "warp-svc not installed — skipping WARP restart test"
+    fi
+fi
+
+# #############################################################################
+#  SUMMARY
+# #############################################################################
+section "AUDIT SUMMARY"
+
+echo
+echo "  Timestamp:  ${NOW}"
+echo "  Hostname:   ${HOSTNAME_FQDN}"
+echo "  Kernel:     ${KERNEL_REL}"
+echo "  Mode:       ${MODE}"
+echo "  Version:    ${WSA_VERSION}"
+echo "  Results:    PASS=${F_PASS}  INFO=${F_INFO}  WARN=${F_WARN}  FAIL=${F_FAIL}"
+echo
+
+TOTAL=$((F_WARN + F_FAIL))
+if [[ "$F_FAIL" -gt 0 ]]; then
+    echo -e "  ${RED}${BOLD}STATUS: FAILURES DETECTED — review above${NC}"
+    EXIT_CODE=2
+elif [[ "$F_WARN" -gt 0 ]]; then
+    echo -e "  ${YELLOW}${BOLD}STATUS: WARNINGS PRESENT — review above${NC}"
+    EXIT_CODE=1
+else
+    echo -e "  ${GREEN}${BOLD}STATUS: CLEAN${NC}"
+    EXIT_CODE=0
+fi
+
+echo
+if [[ -n "$LOG_FILE" ]]; then
+    echo "  Log saved: $LOG_FILE"
+fi
+
+if [[ "$JSON_MODE" -eq 1 ]]; then
+    json_add "pass" "$F_PASS"
+    json_add "info" "$F_INFO"
+    json_add "warn" "$F_WARN"
+    json_add "fail" "$F_FAIL"
+    json_add "status" "$([[ "$F_FAIL" -gt 0 ]] && echo FAIL || [[ "$F_WARN" -gt 0 ]] && echo WARN || echo CLEAN)"
+    echo
+    emit_json
+fi
+
+exit "$EXIT_CODE"

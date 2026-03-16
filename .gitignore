@@ -1,0 +1,16 @@
+# Predecessor scripts (merged into workstation-security-audit)
+baseline-security-check
+ghost-hunter
+
+# Claude Code local settings
+.claude/
+
+# Editor and OS artifacts
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
